@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { useHostFeatureAvailability } from "@/runtime/host-features";
 import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
+import { pluginExecutionApprovals } from "./execution-approval";
 import { pluginListQueryKey } from "./plugin-list";
 import { pluginRegistry } from "./registry";
 import { syncPluginCatalog } from "./catalog-sync-model";
@@ -29,6 +30,7 @@ export function PluginCatalogSync({
         connected,
         supported,
         registry: pluginRegistry,
+        approvals: pluginExecutionApprovals,
         onCatalogChanged: () => {
           void queryClient.invalidateQueries({ queryKey: pluginListQueryKey(serverId) });
         },
@@ -36,6 +38,12 @@ export function PluginCatalogSync({
     [audio, client, connected, queryClient, serverId, supported],
   );
 
-  useEffect(() => () => pluginRegistry.removeHost(serverId), [serverId]);
+  useEffect(
+    () => () => {
+      pluginExecutionApprovals.clearHostPending(serverId);
+      pluginRegistry.removeHost(serverId);
+    },
+    [serverId],
+  );
   return null;
 }
