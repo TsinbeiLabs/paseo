@@ -44,14 +44,18 @@ export async function registerSharedBridge(context) {
     while (sessionID && !seen.has(sessionID)) {
       seen.add(sessionID);
       const binding = bindings.get(sessionID);
-      if (binding) return { ...binding, sessionID };
+      if (binding) {
+        const scope = await readBoundContext(sessionID, binding, "?tools");
+        if (scope) return { ...binding, sessionID, context: scope };
+      }
       sessionID = (await context.session.get({ sessionID })).parentID;
     }
     return null;
   }
   async function readBoundContext(sessionID, binding, query = "") {
+    let scope;
     try {
-      return await request(
+      scope = await request(
         binding,
         `/sessions/${encodeURIComponent(sessionID)}/context${query}`,
         undefined,
@@ -60,8 +64,14 @@ export async function registerSharedBridge(context) {
     } catch (error) {
       // A refusal or rejected credentials means this bridge no longer serves the binding.
       if (error?.status !== 401 && !isRefused(error)) throw error;
-      return null;
+      scope = null;
     }
+    if (!scope) {
+      const current = bindings.get(sessionID);
+      if (current?.baseUrl === binding.baseUrl && current?.token === binding.token)
+        bindings.delete(sessionID);
+    }
+    return scope;
   }
   async function install(binding) {
     const manifest = await request(
@@ -96,7 +106,7 @@ export async function registerSharedBridge(context) {
         options: { codemode: false },
         async execute(input, call) {
           const scope = await find(call.sessionID);
-          if (!scope || !(await ownsMcpTool(scope, name))) {
+          if (!scope || !(scope.context.mcpTools ?? []).some((tool) => tool.name === name)) {
             if (native) return withoutOutput(await native.execute(input, call));
             throw new Error(
               scope
@@ -137,13 +147,6 @@ export async function registerSharedBridge(context) {
     registrations.set(key, registration);
     definitions.set(key, { mcpTool: name });
   }
-  async function ownsMcpTool(scope, name) {
-    const own = await request(
-      scope,
-      `/sessions/${encodeURIComponent(scope.sessionID)}/context?tools`,
-    );
-    return (own.mcpTools ?? []).some((tool) => tool.name === name);
-  }
   // A child session starts its first request right away, so Paseo prepares it, including its
   // environment, before the request is built.
   async function adopt(scope, sessionID) {
@@ -161,17 +164,11 @@ export async function registerSharedBridge(context) {
     // A tool name is registered once per location. Another session can still
     // use that definition, even when the session being rebound no longer does.
     const contexts = await Promise.all(
-      [...bindings].map(async ([sessionID, binding]) => [
-        sessionID,
-        await readBoundContext(sessionID, binding, "?tools"),
-      ]),
+      [...bindings].map(([sessionID, binding]) => readBoundContext(sessionID, binding, "?tools")),
     );
-    const inUse = new Set(contexts.flatMap(([, scope]) => (scope ? scope.tools : [])));
+    const inUse = new Set(contexts.flatMap((scope) => (scope ? scope.tools : [])));
     for (const { name } of conflicts) {
       if (inUse.has(name)) throw new Error(`Conflicting Paseo tool definition: ${name}`);
-    }
-    for (const [sessionID, scope] of contexts) {
-      if (!scope) bindings.delete(sessionID);
     }
     for (const { name } of conflicts) {
       await registrations.get(name)?.dispose();
@@ -248,7 +245,6 @@ export async function registerSharedBridge(context) {
               const active = await readBoundContext(input.sessionID, previous);
               if (active)
                 return { error: "OpenCode session is already bound to another Paseo bridge" };
-              bindings.delete(input.sessionID);
               await clearUnusedDefinitions();
             }
             await install(input);
@@ -285,9 +281,7 @@ export async function registerSharedBridge(context) {
   const filter = await context.session.hook("context", async (input) => {
     const binding = await find(input.sessionID);
     if (binding) await adopt(binding, input.sessionID);
-    const scope =
-      binding &&
-      (await request(binding, `/sessions/${encodeURIComponent(binding.sessionID)}/context?tools`));
+    const scope = binding?.context;
     const allowed = new Set((scope?.tools ?? []).map((name) => `paseo_${name}`));
     const mcpTools = new Map((scope?.mcpTools ?? []).map((tool) => [tool.name, tool]));
     for (const name of Object.keys(input.tools)) {
