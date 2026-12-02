@@ -242,6 +242,52 @@ describe.each<Mode>(["explicit", "discovered", "owned"])("OpenCode v2 %s server"
 describe.each<Mode>(["explicit", "discovered"])("OpenCode v2 %s shared service", (mode) => {
   const state = useFixture(mode, { userHub: true });
 
+  test("a native prompt reaches the model after the Paseo bridge stops", async () => {
+    const { cleanups } = state;
+    const { client, project, service, bridge } = state.fixture!;
+    const hub = await HttpMcpFixture.start({
+      token: "agent-token",
+      marker: "AGENT_OK",
+      instructions: "Instructions from the live Paseo owner.",
+    });
+    cleanups.push(() => hub.close());
+    const { config, launch } = hubLaunch({
+      cwd: project,
+      agentId: "stopped-owner",
+      hub,
+      token: "agent-token",
+      secret: "fixture-secret",
+    });
+    const session = await client.createSession(config, launch, { persistSession: false });
+    cleanups.push(() => session.close());
+    const warmup = "prepare the bound session";
+    expect((await session.run(warmup)).finalText).toBe("OK");
+    expect(agentMcpTools(service.requestsFor(warmup)[0]!)).toEqual([
+      expect.objectContaining({ name: "hub_marker", description: "Return AGENT_OK" }),
+    ]);
+
+    // Only Paseo's listener stops; the native service and its plugin state survive.
+    await bridge.close();
+    const opencode = OpenCode.make({
+      baseUrl: service.url,
+      headers: {
+        Authorization: `Basic ${Buffer.from(`opencode:${service.password}`).toString("base64")}`,
+      },
+    });
+    await opencode.session.prompt({
+      sessionID: session.id!,
+      text: "continue directly in OpenCode",
+    });
+    await expect
+      .poll(() => service.requestsFor(warmup).length, { timeout: 30_000 })
+      .toBeGreaterThan(1);
+    const request = service.requestsFor(warmup).at(-1)!;
+    expect(agentMcpTools(request)).toEqual([
+      expect.objectContaining({ name: "hub_marker", description: "Return USER_OK" }),
+    ]);
+    expect(request.transcript).not.toContain("Instructions from the live Paseo owner.");
+  }, 60_000);
+
   test("isolates same-named MCP servers between sessions in one directory and closes them", async () => {
     const { cleanups } = state;
     const fixture = state.fixture!;

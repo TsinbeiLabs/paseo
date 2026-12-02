@@ -314,7 +314,7 @@ async function registerAtLocation(bridge: OpenCodeBridge, home: string) {
     bind: (owner: OpenCodeBridge, sessionID: string) =>
       rpc.bind!({ sessionID, ...owner.sharedV2Connection() }),
     visible: async (sessionID: string) => {
-      const context = { sessionID, tools: { ...tools }, system: [] };
+      const context = { sessionID, tools: { native: {}, ...tools }, system: [] };
       for (const hook of hooks) await hook(context);
       return context.tools;
     },
@@ -384,6 +384,63 @@ test("binding another session at the same location preserves the first session's
     expect(await location.visible("first")).toHaveProperty("paseo_echo.description", "echo");
   } finally {
     await location?.dispose();
+    await bridge.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a native request retires a stopped bridge without disturbing live sessions", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "paseo-native-stale-bridge-"));
+  const old = new OpenCodeBridge({ paseoHome: home, logger: createTestLogger() });
+  const peer = new OpenCodeBridge({ paseoHome: home, logger: createTestLogger() });
+  const next = new OpenCodeBridge({ paseoHome: home, logger: createTestLogger() });
+  await old.start();
+  await peer.start();
+  addSession(old, "first", { echo: "echo" });
+  addSession(peer, "peer", { echo: "echo" });
+  const location = await registerAtLocation(old, home);
+  await location.bind(old, "first");
+  await location.bind(peer, "peer");
+  try {
+    // Drain the pooled HTTP connection before stopping the listener: a reset of an
+    // existing connection is inconclusive, unlike refusal of a new connection.
+    await fetch(`${old.sharedV2Connection().baseUrl}/_internal/opencode/tools`, {
+      headers: { Authorization: `Bearer ${old.sharedV2Connection().token}`, Connection: "close" },
+    }).then((response) => response.arrayBuffer());
+    await old.close();
+    // Desktop prepares a request before Paseo has resumed the stored agent.
+    await expect(location.visible("first")).resolves.toEqual({ native: {} });
+    await expect(location.visible("first")).resolves.toEqual({ native: {} });
+    expect(await location.visible("peer")).toHaveProperty("paseo_echo");
+    await next.start();
+    addSession(next, "first", { echo: "echo" });
+    await expect(location.bind(next, "first")).resolves.toEqual(BOUND_WITHOUT_MCP);
+    expect(await location.visible("first")).toHaveProperty("paseo_echo");
+  } finally {
+    await location.dispose();
+    await old.close();
+    await peer.close();
+    await next.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a native request retires a session the live bridge no longer serves", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "paseo-native-released-bridge-"));
+  const bridge = new OpenCodeBridge({ paseoHome: home, logger: createTestLogger() });
+  await bridge.start();
+  const release = addSession(bridge, "first", { echo: "echo" });
+  const location = await registerAtLocation(bridge, home);
+  await location.bind(bridge, "first");
+  try {
+    release();
+    await expect(location.visible("first")).resolves.toEqual({ native: {} });
+    addSession(bridge, "first", { echo: "echo" });
+    await expect(location.visible("first")).resolves.toEqual({ native: {} });
+    await expect(location.bind(bridge, "first")).resolves.toEqual(BOUND_WITHOUT_MCP);
+    expect(await location.visible("first")).toHaveProperty("paseo_echo");
+  } finally {
+    await location.dispose();
     await bridge.close();
     await rm(home, { recursive: true, force: true });
   }
