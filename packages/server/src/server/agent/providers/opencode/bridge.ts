@@ -360,8 +360,10 @@ export async function materializeOpenCodeV2Plugin(paseoHome: string): Promise<st
   // V2 ignores configured file paths; it loads a package directory's server entry point.
   const directory = path.join(paseoHome, "runtime", "opencode", `paseo-v2-${digest}`);
   await writeFileAtomic(path.join(directory, "server.js"), artifact);
-  const state = await readFile(new URL("./v2/state.mjs", import.meta.url));
-  await writeFileAtomic(path.join(directory, "state.mjs"), state);
+  const state = await readFile(new URL("./v2/state.mjs", import.meta.url), "utf8");
+  // This module keeps live bindings across reloads and cannot be replaced. Git
+  // checkouts can use CRLF, so materialize the same bytes on every build host.
+  await writeFileAtomic(path.join(directory, "state.mjs"), state.replaceAll("\r\n", "\n"));
   await writeFileAtomic(
     path.join(directory, "package.json"),
     JSON.stringify({
