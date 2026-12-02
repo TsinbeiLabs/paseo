@@ -9,6 +9,7 @@ import {
   expectRemovedPlugin,
 } from "../support/helpers/plugin-reconnect";
 import { verifyPluginTranslations } from "../support/helpers/plugin-translations";
+import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { pluginRequirements } from "../support/helpers/plugin-fixture";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -98,6 +99,7 @@ export default function contribute(plugin) {
 
 async function openHostUiPlugin(page: Page): Promise<void> {
   await gotoAppShell(page);
+  await approveClientPluginsInUi(page, [PLUGIN_ID]);
   await page.getByRole("button", { name: "Host UI", exact: true }).click();
 }
 
