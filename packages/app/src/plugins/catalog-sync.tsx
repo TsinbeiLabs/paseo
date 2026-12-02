@@ -2,7 +2,7 @@ import { useVoiceAudioEngineOptional } from "@/contexts/voice-context";
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { useHostFeatureAvailability } from "@/runtime/host-features";
+import { useHostFeature, useHostFeatureAvailability } from "@/runtime/host-features";
 import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { pluginExecutionApprovals } from "./execution-approval";
 import { pluginListQueryKey } from "./plugin-list";
@@ -19,6 +19,7 @@ export function PluginCatalogSync({
   const audio = useVoiceAudioEngineOptional();
   const connected = useHostRuntimeIsConnected(serverId);
   const supported = useHostFeatureAvailability(serverId, "plugins");
+  const pluginManagementSupported = useHostFeature(serverId, "pluginManagement");
   const queryClient = useQueryClient();
 
   useEffect(
@@ -29,13 +30,14 @@ export function PluginCatalogSync({
         audio,
         connected,
         supported,
+        pluginManagementSupported,
         registry: pluginRegistry,
         approvals: pluginExecutionApprovals,
         onCatalogChanged: () => {
           void queryClient.invalidateQueries({ queryKey: pluginListQueryKey(serverId) });
         },
       }),
-    [audio, client, connected, queryClient, serverId, supported],
+    [audio, client, connected, pluginManagementSupported, queryClient, serverId, supported],
   );
 
   useEffect(

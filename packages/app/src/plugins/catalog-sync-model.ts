@@ -13,15 +13,17 @@ interface CatalogSyncInput {
   connected: boolean;
   /** `null` while `server_info` has not yet arrived for this host. */
   supported: boolean | null;
+  pluginManagementSupported?: boolean;
   registry: Pick<
     PluginRegistry,
     "installCatalog" | "getSnapshot" | "removeHost" | "setCatalogStatus"
   > &
-    Partial<Pick<PluginRegistry, "isCompatible">>;
+    Partial<Pick<PluginRegistry, "isCompatible" | "pruneDisallowed">>;
   approvals?: Pick<
     PluginExecutionApprovals,
     "load" | "reconcileHostPlugins" | "clearHostPending" | "subscribe"
-  >;
+  > &
+    Partial<Pick<PluginExecutionApprovals, "getDecidedPluginIds" | "pruneHostPlugins">>;
   onCatalogChanged?: () => void;
 }
 
@@ -31,6 +33,7 @@ export function syncPluginCatalog({
   audio,
   connected,
   supported,
+  pluginManagementSupported = false,
   registry,
   approvals,
   onCatalogChanged,
@@ -47,9 +50,14 @@ export function syncPluginCatalog({
     return () => {};
   }
   // A dropped socket reconnects on the same client, so installations keep rendering offline.
+  // Keep enforcing local block decisions immediately while disconnected.
   if (!connected) {
     approvals?.clearHostPending(serverId);
-    return () => {};
+    return (
+      approvals?.subscribe(() => {
+        registry.pruneDisallowed?.(serverId);
+      }) ?? (() => {})
+    );
   }
   registry.setCatalogStatus(serverId, "loading");
   const installationOptions = { client, audio };
@@ -79,12 +87,31 @@ export function syncPluginCatalog({
       if (cancelled) return undefined;
       registry.setCatalogStatus(serverId, "loading");
       return Promise.all([client.getPluginCatalog(), approvals?.load()])
-        .then(([catalog]) => {
-          if (!cancelled) {
-            latestCatalog = catalog;
-            applyCatalog(replacePluginId);
-            registry.setCatalogStatus(serverId, "ready");
+        .then(async ([catalog]) => {
+          if (cancelled) return undefined;
+          if (
+            approvals?.getDecidedPluginIds &&
+            approvals.pruneHostPlugins &&
+            pluginManagementSupported
+          ) {
+            const catalogIds = new Set(catalog.map((entry) => entry.id));
+            const missingDecided = approvals
+              .getDecidedPluginIds(serverId)
+              .some((id) => !catalogIds.has(id));
+            if (missingDecided) {
+              const installed = await client.listPlugins().catch(() => null);
+              if (cancelled) return undefined;
+              if (installed !== null) {
+                approvals.pruneHostPlugins(
+                  serverId,
+                  installed.map((item) => item.id),
+                );
+              }
+            }
           }
+          latestCatalog = catalog;
+          applyCatalog(replacePluginId);
+          registry.setCatalogStatus(serverId, "ready");
           return undefined;
         })
         .catch((error) => {
