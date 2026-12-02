@@ -193,6 +193,10 @@ Draft metadata lookups should avoid creating provider sessions when the upstream
 
 Provider session import has its own contract. The picker calls `listImportableSessions` and receives rows only: provider handle, cwd, title, prompt previews, and last activity. Import calls `importSession({ providerHandleId, cwd })` for the selected row and must not call listing again. The provider returns the resumed session, storage config, persistence handle, and hydrated timeline for that one native session; `AgentManager.importProviderSession` seeds the daemon timeline and publishes the Paseo agent only after it is ready.
 
+For a shared OpenCode v2 service, set `PASEO_OPENCODE_AUTO_IMPORT=true` on the daemon launcher to register new native conversations automatically. The first enabled start records an activation time in `$PASEO_HOME/opencode-auto-import.json`; older conversations stay out. Keep that file across restarts so conversations created while Paseo was offline can catch up. Delete neither it nor existing agent records to refresh the list.
+
+Auto-import connects only to an already-running service selected by the OpenCode provider's connection settings. It never starts an OpenCode server for discovery. New main sessions are imported after their first user prompt and once they are idle; empty tabs, child sessions, archived sessions, and any previously imported handle are excluded. A five-second readiness check drains pending imports serially. Reconnection reads session metadata in pages, not historical transcripts; only an eligible conversation enters the ordinary import pipeline. This does not mirror native title, archive, or model changes into an existing Paseo record, and does not automatically attach a running native conversation.
+
 ## Provider Helper Processes
 
 Provider-owned helper processes that can outlive an individual agent session must be recorded in the daemon's managed-process registry. Store provider/kind metadata, the PID, launch command/args, and process identity captured from the platform process table. Remove the record on normal exit or shutdown.

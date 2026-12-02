@@ -1,11 +1,12 @@
 import { OpenCode } from "@opencode/client";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { createTestLogger } from "../../../test-utils/test-logger.js";
+import { createTestPaseoDaemon } from "../../test-utils/paseo-daemon.js";
 import type { AgentLaunchContext, AgentSession, AgentSessionConfig } from "../agent-sdk-types.js";
 import { OpenCodeBridge } from "./opencode/bridge.js";
 import { provisionLocalBridge } from "./opencode/v2/bridge-provisioning.js";
@@ -360,4 +361,147 @@ describe.each<Mode>(["explicit", "discovered"])("OpenCode v2 %s shared service",
     const afterClose = `after close ${scriptedCall("hub_marker")}`;
     expect((await second!.run(afterClose)).finalText).toBe("RESULT HUB_OK_2");
   }, 120_000);
+});
+
+describe("OpenCode native auto-import", () => {
+  const state = useFixture("explicit");
+
+  test("a new native conversation appears once in Paseo without importing old or empty tabs", async () => {
+    const { service, project, client, bridge, root } = state.fixture!;
+    const native = OpenCode.make({
+      baseUrl: service.url,
+      headers: {
+        Authorization: `Basic ${Buffer.from(`opencode:${service.password}`).toString("base64")}`,
+      },
+    });
+    const old = await native.session.create({ location: { directory: project }, agent: "build" });
+    await native.session.prompt({ sessionID: old.id, text: "old conversation" });
+    const previous = {
+      enabled: process.env.PASEO_OPENCODE_AUTO_IMPORT,
+      url: process.env.PASEO_OPENCODE_SERVER_URL,
+      password: process.env.PASEO_OPENCODE_SERVER_PASSWORD,
+    };
+    process.env.PASEO_OPENCODE_AUTO_IMPORT = "true";
+    process.env.PASEO_OPENCODE_SERVER_URL = service.url;
+    process.env.PASEO_OPENCODE_SERVER_PASSWORD = service.password;
+    let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+    try {
+      const paseoHomeRoot = path.join(root, "auto-import-daemon");
+      daemon = await createTestPaseoDaemon({
+        agentClients: { opencode: client },
+        paseoHomeRoot,
+        cleanup: false,
+      });
+      const blank = await native.session.create({
+        location: { directory: project },
+        agent: "build",
+        model: { providerID: "test", id: "test-model" },
+      });
+      await native.session.prompt({
+        sessionID: old.id,
+        text: scriptedCall("subagent", {
+          agent: "general",
+          description: "Child exclusion",
+          prompt: "auto-import child prompt",
+        }),
+      });
+      function childReachedModel() {
+        return service.agentRequests.some((request) =>
+          request.prompt.endsWith("auto-import child prompt"),
+        );
+      }
+      await expect.poll(childReachedModel, { timeout: 20_000 }).toBe(true);
+      const children = await native.session.list({ parentID: old.id });
+      expect(children.data.length).toBeGreaterThan(0);
+      const session = await native.session.create({
+        location: { directory: project },
+        agent: "build",
+        model: { providerID: "test", id: "test-model" },
+        permissions: [],
+      });
+      await native.session.prompt({ sessionID: session.id, text: "new native conversation" });
+      async function handles() {
+        return (await daemon!.daemon.agentStorage.listAll()).map(
+          (row) => row.persistence?.nativeHandle,
+        );
+      }
+      await expect.poll(handles, { timeout: 30_000 }).toContain(session.id);
+      const records = await daemon.daemon.agentStorage.listAll();
+      expect(records.filter((row) => row.persistence?.nativeHandle === session.id)).toHaveLength(1);
+      expect(records.some((row) => row.persistence?.nativeHandle === old.id)).toBe(false);
+      expect(records.some((row) => row.persistence?.nativeHandle === blank.id)).toBe(false);
+      const imported = records.find((row) => row.persistence?.nativeHandle === session.id)!;
+      expect(imported.provider).toBe("opencode");
+      expect(imported.cwd).toBe(project);
+      expect(service.requestsFor("new native conversation")).toHaveLength(1);
+      const info = await native.session.get({ sessionID: session.id });
+      expect(info.model).toMatchObject({ providerID: "test", id: "test-model" });
+      expect(info.permissions).toEqual(session.permissions);
+      await daemon.close();
+      daemon = undefined;
+      const offline = await native.session.create({
+        location: { directory: project },
+        agent: "build",
+        model: { providerID: "test", id: "test-model" },
+      });
+      await native.session.prompt({
+        sessionID: offline.id,
+        text: "created while Paseo was stopped",
+      });
+      const resumedClient = new OpenCodeV2AgentClient({
+        logger: createTestLogger(),
+        bridge,
+        settings: {
+          env: {
+            [EXTERNAL_SERVER_URL_ENV]: service.url,
+            [EXTERNAL_SERVER_PASSWORD_ENV]: service.password,
+          },
+        },
+      });
+      state.cleanups.push(() => resumedClient.shutdown());
+      daemon = await createTestPaseoDaemon({
+        agentClients: { opencode: resumedClient },
+        paseoHomeRoot,
+        cleanup: false,
+      });
+      await expect.poll(handles, { timeout: 30_000 }).toContain(offline.id);
+      const afterRestart = await handles();
+      expect(afterRestart.filter((id) => id === session.id)).toHaveLength(1);
+      expect(afterRestart).not.toContain(old.id);
+      expect(afterRestart).not.toContain(blank.id);
+      expect(service.requestsFor("created while Paseo was stopped")).toHaveLength(1);
+      const evidence = {
+        newConversationCopies: afterRestart.filter((id) => id === session.id).length,
+        offlineConversationCopies: afterRestart.filter((id) => id === offline.id).length,
+        oldConversationImported: afterRestart.includes(old.id),
+        blankTabImported: afterRestart.includes(blank.id),
+        childConversationImported: children.data.some((child) => afterRestart.includes(child.id)),
+        newConversationModelRequests: service.requestsFor("new native conversation").length,
+        offlineConversationModelRequests: service.requestsFor("created while Paseo was stopped")
+          .length,
+      };
+      expect(evidence).toEqual({
+        newConversationCopies: 1,
+        offlineConversationCopies: 1,
+        oldConversationImported: false,
+        blankTabImported: false,
+        childConversationImported: false,
+        newConversationModelRequests: 1,
+        offlineConversationModelRequests: 1,
+      });
+      const evidenceDir = path.join(process.cwd(), ".artifacts", "opencode-auto-import");
+      await mkdir(evidenceDir, { recursive: true });
+      await writeFile(path.join(evidenceDir, "result.json"), JSON.stringify(evidence, null, 2));
+    } finally {
+      await daemon?.close();
+      for (const [key, value] of Object.entries({
+        PASEO_OPENCODE_AUTO_IMPORT: previous.enabled,
+        PASEO_OPENCODE_SERVER_URL: previous.url,
+        PASEO_OPENCODE_SERVER_PASSWORD: previous.password,
+      })) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }, 60_000);
 });
