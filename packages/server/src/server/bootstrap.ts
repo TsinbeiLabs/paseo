@@ -4,6 +4,7 @@ import { createRestartRecovery } from "./agent/restart-recovery/index.js";
 import { sendPromptToAgent, unarchiveAgentState } from "./agent/agent-prompt.js";
 import { createChangeRequestWatches } from "./agent/change-request-watches/index.js";
 import { createIdleRuntimeCleanup } from "./agent/idle-runtime-cleanup/index.js";
+import { startOpenCodeAutoImport } from "./agent/opencode-auto-import.js";
 import {
   createFinishSubscriptions,
   createFinishObservation,
@@ -1879,6 +1880,7 @@ async function assemblePaseoDaemon({
 
   logger.info({ elapsed: elapsed() }, "Bootstrap complete, ready to start listening");
 
+  let openCodeAutoImport: Awaited<ReturnType<typeof startOpenCodeAutoImport>> | undefined;
   const start = async () => {
     let mainStarted = false;
     try {
@@ -2126,6 +2128,16 @@ async function assemblePaseoDaemon({
       // model loading doesn't block the server from accepting connections.
       speechService.start();
       scriptHealthMonitor.start();
+      if (process.env.PASEO_OPENCODE_AUTO_IMPORT === "true") {
+        openCodeAutoImport = await startOpenCodeAutoImport({
+          paseoHome: config.paseoHome,
+          env: config.agentProviderSettings?.opencode?.env,
+          agentManager,
+          agentStorage,
+          workspaceProvisioning,
+          logger,
+        });
+      }
     } catch (error) {
       localCredential = null;
       await deleteLocalCredential(config.paseoHome);
@@ -2164,6 +2176,7 @@ async function assemblePaseoDaemon({
       workspaceReconciliation.dispose();
       scriptHealthMonitor.stop();
       unsubscribeIdleRuntimeCleanup();
+      await openCodeAutoImport?.close();
       await idleRuntimeCleanup.close();
       // Freeze both ingress and registration before taking the agent closure snapshot.
       wsServer?.prepareForShutdown();
